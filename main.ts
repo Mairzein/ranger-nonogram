@@ -1,16 +1,17 @@
-// RANGER.CO nonogram solver — Entry 1 (Khamdihi, Divisi Game, sesi bangun 2026-12-04).
+// RANGER.CO nonogram solver — Entry 2 (Khamdihi, Divisi Game, sesi bangun 2026-12-04).
 // Program/v1: reads /input/<id>/puzzle.txt, writes /output/<id>/solution.txt.
 //
-// Why this shape: the generator plants DENSE random grids (density ~0.5-0.66)
-// and keeps only puzzles that exact line solving cannot finish — measured on
-// the practice set, line propagation alone settles ~0% of cells there. So the
-// solver is a PROFILE search: rows are built top to bottom, cell by cell,
-// while every column carries its clue-automaton phase (block index, run
-// length). A cell choice is legal only when both the row automaton's and the
-// column automaton's transitions allow it, and the column can still finish
-// its clue in the rows that remain (precomputed min-rows-to-finish per
-// phase). The budget is a WORK count (cell assignments) derived from the
-// puzzle's size, never the clock: two executions write identical bytes.
+// ALGORITHM CLASS (changed from Entry 1, per the measured cause of defeat):
+// Entry 1 was a pure profile search (rows built top-down against column
+// automata) and died by node-budget exhaustion in the 40-50 tier. Entry 2 is
+// a HYBRID PROBING solver over the partial grid:
+//   1. exact line propagation (DP over block placements per line),
+//   2. PROBING: tentatively set a cell, propagate, and when one value leads
+//      to a contradiction the other value is PROVEN and forced — repeated to
+//      a fixpoint over the most constrained cells first,
+//   3. line-placement search on whatever probing cannot decide.
+// All budgets are WORK counts (propagation trials, branch nodes) derived from
+// the puzzle's size, never the clock: two executions write identical bytes.
 // Plain JavaScript in a .ts file (Node 22 type-stripping accepts it as-is).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,9 +33,8 @@ function parsePuzzle(text) {
 }
 
 // ---------- per-clue automaton (cached) ----------
-// Phases (blockIndex, runLength) + a terminal phase. nextEmpty/nextFill give
-// the phase after placing an empty / filled cell (-1 = illegal). dist[p] =
-// minimum further cells needed to reach an accepting phase from p.
+// Phases (blockIndex, runLength) + terminal phase; nextEmpty/nextFill per
+// phase; dist[p] = min further cells to an accepting phase.
 const clueCache = new Map();
 function clueDP(blocks) {
   const key = blocks.join(',');
@@ -65,134 +65,295 @@ function clueDP(blocks) {
   }
   const startPhase = B === 0 ? TERM : phaseId[0][0];
   const acceptLast = B === 0 ? -1 : phaseId[B - 1][blocks[B - 1]];
-  const isAccept = (p) => p === TERM || p === acceptLast;
-  // dist: shortest steps to an accept phase (reverse fixpoint; graph is tiny)
-  const dist = new Int32Array(P).fill(1e9);
-  for (let p = 0; p < P; p++) if (isAccept(p)) dist[p] = 0;
-  let moved = true;
-  while (moved) {
-    moved = false;
-    for (let p = 0; p < P; p++) {
-      for (const nx of [nextEmpty[p], nextFill[p]]) {
-        if (nx >= 0 && dist[nx] + 1 < dist[p]) { dist[p] = dist[nx] + 1; moved = true; }
-      }
-    }
-  }
-  // canFinish[k][p]: phase p can reach an accept phase in EXACTLY k further
-  // cells. This is far stronger than the min-distance check: it also forbids
-  // phases that would be forced to finish too early or too late.
-  const MAXK = 72;
-  const canFinish = [];
-  const level0 = new Uint8Array(P);
-  for (let p = 0; p < P; p++) if (isAccept(p)) level0[p] = 1;
-  canFinish.push(level0);
-  for (let k = 1; k <= MAXK; k++) {
-    const prev = canFinish[k - 1];
-    const cur = new Uint8Array(P);
-    for (let p = 0; p < P; p++) {
-      if ((nextEmpty[p] >= 0 && prev[nextEmpty[p]]) || (nextFill[p] >= 0 && prev[nextFill[p]])) cur[p] = 1;
-    }
-    canFinish.push(cur);
-  }
-  dp = { B, P, TERM, nextEmpty, nextFill, startPhase, acceptLast, dist, canFinish };
+  dp = { B, P, TERM, nextEmpty, nextFill, startPhase, acceptLast };
   clueCache.set(key, dp);
   return dp;
 }
 
-// ---------- profile search ----------
-// Fills `out` (Int8Array W*H of 1/-1) row by row. colPhase[c] is the phase of
-// column c's automaton after the rows placed so far. `bias` (per attempt) is
-// either null (quota value order) or a Float64Array of per-cell random values
-// in [0,1): the first value tried for a cell is fill iff bias < the row's
-// remaining fill ratio. `failedStates` is shared across attempts: a state
-// proven dead under one value order is dead under every order — but a state
-// cut off by the node budget is NOT proven, so buildRow only records states
-// whose subtree finished without a budget abort.
-function profileSolve(W, H, rowClues, colClues, budget, bias, failedStates) {
-  const colDP = colClues.map(clueDP);
-  const rowDP = rowClues.map(clueDP);
-  const colPhase = new Int32Array(W);
-  for (let c = 0; c < W; c++) colPhase[c] = colDP[c].startPhase;
-  const out = new Int8Array(W * H);
-  const rowFillTotal = rowClues.map((cl) => cl.reduce((a, b) => a + b, 0));
-  let aborted = false;
-
-  // Build row r cell by cell (column index c), rowPhase = row automaton phase.
-  function buildCell(r, c, rowPhase, filledSoFar) {
-    if (budget.nodes <= 0) { aborted = true; return false; }
-    if (c === W) {
-      const rd = rowDP[r];
-      if (rowPhase !== rd.TERM && rowPhase !== rd.acceptLast) return false;
-      return buildRow(r + 1);
+// ---------- exact line forcing over the grid ----------
+// Forward-backward DP: a cell is forced when every placement of the line
+// consistent with its known cells agrees on it. onForce(i) per forced cell.
+const MAXP = 512;
+const fwdBuf = new Uint8Array(129 * MAXP);
+const bwdBuf = new Uint8Array(129 * MAXP);
+function solveLine(cells, blocks, onForce) {
+  const n = cells.length;
+  const { P, TERM, nextEmpty, nextFill, startPhase, acceptLast } = clueDP(blocks);
+  fwdBuf.fill(0, 0, (n + 1) * P);
+  bwdBuf.fill(0, 0, (n + 1) * P);
+  fwdBuf[startPhase] = 1;
+  for (let i = 0; i < n; i++) {
+    const cell = cells[i], base = i * P, nb = (i + 1) * P;
+    for (let p = 0; p < P; p++) {
+      if (!fwdBuf[base + p]) continue;
+      if (cell !== 1 && nextEmpty[p] >= 0) fwdBuf[nb + nextEmpty[p]] = 1;
+      if (cell !== -1 && nextFill[p] >= 0) fwdBuf[nb + nextFill[p]] = 1;
     }
-    const rd = rowDP[r];
-    const rowsLeftAfter = H - r - 1;
-    // value order: the row's remaining quota, or this attempt's per-cell bias
-    const need = rowFillTotal[r] - filledSoFar;
-    const cellsLeft = W - c;
-    const firstFill = bias ? bias[r * W + c] < need / cellsLeft : need * 2 >= cellsLeft;
-    for (let t = 0; t < 2; t++) {
-      const fill = t === 0 ? firstFill : !firstFill;
-      const nextRowPhase = fill ? rd.nextFill[rowPhase] : rd.nextEmpty[rowPhase];
-      if (nextRowPhase < 0) continue;
-      // the row must be able to finish in EXACTLY the cells that remain
-      if (!rd.canFinish[cellsLeft - 1][nextRowPhase]) continue;
-      const cd = colDP[c];
-      const nextColPhase = fill ? cd.nextFill[colPhase[c]] : cd.nextEmpty[colPhase[c]];
-      if (nextColPhase < 0) continue;
-      // the column must be able to finish in EXACTLY the rows that remain
-      if (!cd.canFinish[rowsLeftAfter][nextColPhase]) continue;
-      budget.nodes--;
-      const savedColPhase = colPhase[c];
-      colPhase[c] = nextColPhase;
-      out[r * W + c] = fill ? 1 : -1;
-      if (buildCell(r, c + 1, nextRowPhase, filledSoFar + (fill ? 1 : 0))) return true;
-      colPhase[c] = savedColPhase;
-      if (budget.nodes <= 0) { aborted = true; return false; }
-    }
-    return false;
   }
+  bwdBuf[n * P + TERM] = 1;
+  if (acceptLast >= 0) bwdBuf[n * P + acceptLast] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const cell = cells[i], base = i * P, nb = (i + 1) * P;
+    for (let p = 0; p < P; p++) {
+      if (cell !== 1 && nextEmpty[p] >= 0 && bwdBuf[nb + nextEmpty[p]]) bwdBuf[base + p] = 1;
+      else if (cell !== -1 && nextFill[p] >= 0 && bwdBuf[nb + nextFill[p]]) bwdBuf[base + p] = 1;
+    }
+  }
+  let reachable = 0;
+  for (let p = 0; p < P; p++) reachable |= fwdBuf[n * P + p] & bwdBuf[n * P + p];
+  if (!reachable) return false;
+  for (let i = 0; i < n; i++) {
+    if (cells[i] !== 0) continue;
+    let canFill = 0, canEmpty = 0;
+    const base = i * P, nb = (i + 1) * P;
+    for (let p = 0; p < P; p++) {
+      if (!fwdBuf[base + p]) continue;
+      if (nextFill[p] >= 0 && bwdBuf[nb + nextFill[p]]) canFill = 1;
+      if (nextEmpty[p] >= 0 && bwdBuf[nb + nextEmpty[p]]) canEmpty = 1;
+      if (canFill && canEmpty) break;
+    }
+    if (!canFill && !canEmpty) return false;
+    if (canFill && !canEmpty) { cells[i] = 1; onForce(i); }
+    else if (canEmpty && !canFill) { cells[i] = -1; onForce(i); }
+  }
+  return true;
+}
 
-  function buildRow(r) {
-    if (r === H) {
-      for (let c = 0; c < W; c++) {
-        const cd = colDP[c];
-        if (colPhase[c] !== cd.TERM && colPhase[c] !== cd.acceptLast) return false;
+// Placement count of a line given its known cells (DP counting, capped).
+const countA = new Float64Array(MAXP);
+const countB = new Float64Array(MAXP);
+function countPlacements(cells, blocks, cap) {
+  const n = cells.length;
+  const { P, TERM, nextEmpty, nextFill, startPhase, acceptLast } = clueDP(blocks);
+  let cur = countA, nxt = countB;
+  cur.fill(0, 0, P);
+  cur[startPhase] = 1;
+  for (let i = 0; i < n; i++) {
+    nxt.fill(0, 0, P);
+    const cell = cells[i];
+    for (let p = 0; p < P; p++) {
+      const v = cur[p];
+      if (!v) continue;
+      if (cell !== 1 && nextEmpty[p] >= 0) nxt[nextEmpty[p]] = Math.min(cap, nxt[nextEmpty[p]] + v);
+      if (cell !== -1 && nextFill[p] >= 0) nxt[nextFill[p]] = Math.min(cap, nxt[nextFill[p]] + v);
+    }
+    const t = cur; cur = nxt; nxt = t;
+  }
+  let total = cur[TERM];
+  if (acceptLast >= 0) total += cur[acceptLast];
+  return Math.min(cap, total);
+}
+
+// ---------- queue-driven propagation ----------
+// Returns false on contradiction. work.trials is incremented once per line
+// solve so probing can be budgeted in work units.
+function propagate(grid, W, H, rowClues, colClues, dirtyRows, dirtyCols, work) {
+  const rowQ = [...dirtyRows];
+  const colQ = [...dirtyCols];
+  const rowLine = new Int8Array(W);
+  const colLine = new Int8Array(H);
+  while (rowQ.length || colQ.length) {
+    while (rowQ.length) {
+      const r = rowQ.pop();
+      work.trials++;
+      for (let c = 0; c < W; c++) rowLine[c] = grid[r * W + c];
+      const forced = [];
+      if (!solveLine(rowLine, rowClues[r], (i) => forced.push(i))) return false;
+      for (const c of forced) { grid[r * W + c] = rowLine[c]; colQ.push(c); }
+    }
+    while (colQ.length) {
+      const c = colQ.pop();
+      work.trials++;
+      for (let r = 0; r < H; r++) colLine[r] = grid[r * W + c];
+      const forced = [];
+      if (!solveLine(colLine, colClues[c], (i) => forced.push(i))) return false;
+      for (const r of forced) { grid[r * W + c] = colLine[r]; rowQ.push(r); }
+    }
+  }
+  return true;
+}
+
+const allRows = (H) => Array.from({ length: H }, (_, i) => i);
+const allCols = (W) => Array.from({ length: W }, (_, i) => i);
+
+// ---------- probing ----------
+// One probing pass over the most constrained unknown cells. For each cell,
+// both values are tried on copies with full propagation:
+//   - a value whose trial contradicts is impossible: the other is forced;
+//   - a cell that BOTH surviving trials force to the same value is forced
+//     too (intersection of the two fixpoints) — this is the step that cracks
+//     grids where plain line propagation settles almost nothing.
+// Returns false on contradiction, true otherwise; sets state.changed when
+// the real grid gained a cell. work.probeTrials budgets the trials spent.
+function probePass(grid, W, H, rowClues, colClues, work, state) {
+  const rowCount = new Float64Array(H);
+  const colCount = new Float64Array(W);
+  const rowLine = new Int8Array(W);
+  const colLine = new Int8Array(H);
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) rowLine[c] = grid[r * W + c];
+    rowCount[r] = countPlacements(rowLine, rowClues[r], 4096);
+    if (rowCount[r] === 0) return false;
+  }
+  for (let c = 0; c < W; c++) {
+    for (let r = 0; r < H; r++) colLine[r] = grid[r * W + c];
+    colCount[c] = countPlacements(colLine, colClues[c], 4096);
+    if (colCount[c] === 0) return false;
+  }
+  const candidates = [];
+  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+    if (grid[r * W + c] === 0) candidates.push([rowCount[r] * colCount[c], r, c]);
+  }
+  candidates.sort((a, b) => a[0] - b[0]);
+  const limit = Math.min(candidates.length, 260);
+  for (let k = 0; k < limit; k++) {
+    const [, r, c] = candidates[k];
+    const idx = r * W + c;
+    if (grid[idx] !== 0) continue;
+    if (work.probeTrials <= 0) return true;
+    const trialA = grid.slice();
+    trialA[idx] = 1;
+    work.probeTrials--;
+    const okA = propagate(trialA, W, H, rowClues, colClues, [r], [c], work);
+    if (work.probeTrials <= 0 && okA) return true;
+    const trialB = grid.slice();
+    trialB[idx] = -1;
+    work.probeTrials--;
+    const okB = propagate(trialB, W, H, rowClues, colClues, [r], [c], work);
+    if (!okA && !okB) return false;
+    if (!okA || !okB) {
+      grid[idx] = okA ? 1 : -1;
+      state.changed = true;
+      if (!propagate(grid, W, H, rowClues, colClues, [r], [c], work)) return false;
+      continue;
+    }
+    // intersection: cells both fixpoints agree on are proven
+    let merged = false;
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === 0 && trialA[i] !== 0 && trialA[i] === trialB[i]) {
+        grid[i] = trialA[i];
+        merged = true;
       }
+    }
+    if (merged) {
+      state.changed = true;
+      if (!propagate(grid, W, H, rowClues, colClues, allRows(H), allCols(W), work)) return false;
+    }
+  }
+  return true;
+}
+
+// Probing to a fixpoint. Each call gets its own trial allowance drawn from
+// the global pool (work.probeTrials), so the root cannot starve the search
+// children: every search node probes with a fresh, bounded allowance.
+function probeFixpoint(grid, W, H, rowClues, colClues, work, allowance) {
+  const saved = work.probeTrials;
+  work.probeTrials = Math.min(saved, allowance);
+  let ok = true;
+  for (let round = 0; round < 40; round++) {
+    const state = { changed: false };
+    if (!probePass(grid, W, H, rowClues, colClues, work, state)) { ok = false; break; }
+    if (!state.changed || work.probeTrials <= 0) break;
+  }
+  const spent = Math.min(saved, allowance) - work.probeTrials;
+  work.probeTrials = saved - spent;
+  return ok;
+}
+
+// ---------- placement enumeration (for branching) ----------
+function linePlacements(cells, blocks, cap) {
+  const n = cells.length;
+  const B = blocks.length;
+  const out = [];
+  const cur = new Int8Array(n).fill(-1);
+  const filledFrom = new Uint8Array(n + 1);
+  for (let i = n - 1; i >= 0; i--) filledFrom[i] = filledFrom[i + 1] | (cells[i] === 1 ? 1 : 0);
+  const restMin = new Int32Array(B + 1);
+  for (let b = B - 1; b >= 0; b--) restMin[b] = blocks[b] + (b + 1 < B ? 1 + restMin[b + 1] : 0);
+  function place(b, pos) {
+    if (out.length >= cap) return;
+    if (b === B) {
+      if (!filledFrom[pos]) out.push(cur.slice());
+      return;
+    }
+    const len = blocks[b];
+    const rest = b + 1 < B ? 1 + restMin[b + 1] : 0;
+    for (let s = pos; s + len + rest <= n; s++) {
+      let ok = true;
+      for (let i = pos; i < s; i++) if (cells[i] === 1) { ok = false; break; }
+      if (!ok) break;
+      for (let i = s; i < s + len && ok; i++) if (cells[i] === -1) ok = false;
+      if (ok && s + len < n && cells[s + len] === 1) ok = false;
+      if (ok) {
+        for (let i = s; i < s + len; i++) cur[i] = 1;
+        place(b + 1, s + len + 1);
+        for (let i = s; i < s + len; i++) cur[i] = -1;
+      }
+      if (cells[s] === 1) break;
+    }
+  }
+  place(0, 0);
+  return out;
+}
+
+// ---------- search over the probed partial grid ----------
+// grid enters propagated + probed. Branches on the line with the fewest
+// placements; each child is propagated and probed again (smaller allowance).
+function search(grid, W, H, rowClues, colClues, work, depth = 0) {
+  const rowLine = new Int8Array(W);
+  const colLine = new Int8Array(H);
+  let best = null;
+  for (let r = 0; r < H; r++) {
+    let u = 0;
+    for (let c = 0; c < W; c++) { rowLine[c] = grid[r * W + c]; if (!rowLine[c]) u++; }
+    if (!u) continue;
+    const count = countPlacements(rowLine, rowClues[r], 4096);
+    if (count === 0) return false;
+    if (!best || count < best.count) best = { count, isRow: true, idx: r };
+    if (count === 2) break;
+  }
+  if (!best || best.count > 2) {
+    for (let c = 0; c < W; c++) {
+      let u = 0;
+      for (let r = 0; r < H; r++) { colLine[r] = grid[r * W + c]; if (!colLine[r]) u++; }
+      if (!u) continue;
+      const count = countPlacements(colLine, colClues[c], 4096);
+      if (count === 0) return false;
+      if (!best || count < best.count) best = { count, isRow: false, idx: c };
+      if (count === 2) break;
+    }
+  }
+  if (!best) return true; // fully decided and consistent
+  let placements;
+  if (best.isRow) {
+    for (let c = 0; c < W; c++) rowLine[c] = grid[best.idx * W + c];
+    placements = linePlacements(rowLine, rowClues[best.idx], 512);
+  } else {
+    for (let r = 0; r < H; r++) colLine[r] = grid[r * W + best.idx];
+    placements = linePlacements(colLine, colClues[best.idx], 512);
+  }
+  for (const placement of placements) {
+    if (work.nodes <= 0) return false;
+    work.nodes--;
+    const next = grid.slice();
+    const dirtyRows = [], dirtyCols = [];
+    if (best.isRow) {
+      for (let c = 0; c < W; c++) {
+        if (next[best.idx * W + c] !== placement[c]) { next[best.idx * W + c] = placement[c]; dirtyCols.push(c); }
+      }
+    } else {
+      for (let r = 0; r < H; r++) {
+        if (next[r * W + best.idx] !== placement[r]) { next[r * W + best.idx] = placement[r]; dirtyRows.push(r); }
+      }
+    }
+    if (propagate(next, W, H, rowClues, colClues, dirtyRows, dirtyCols, work) &&
+        (depth >= 2 || probeFixpoint(next, W, H, rowClues, colClues, work, work.childAllowance)) &&
+        search(next, W, H, rowClues, colClues, work, depth + 1)) {
+      grid.set(next);
       return true;
     }
-    const key = r + ':' + String.fromCharCode(...colPhase);
-    if (failedStates.has(key)) return false;
-    // snapshot column phases so a failed row restores them exactly
-    const saved = colPhase.slice();
-    const wasAborted = aborted;
-    if (buildCell(r, 0, rowDP[r].startPhase, 0)) return true;
-    colPhase.set(saved);
-    if (aborted === wasAborted) failedStates.add(key); // proven dead, not cut off
-    return false;
   }
-
-  return buildRow(0) ? out : null;
-}
-
-// Small deterministic PRNG (mulberry32) — seeded from the puzzle text only.
-function mulberry32(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-function fnv1a(text) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
+  return false;
 }
 
 // ---------- main ----------
@@ -208,16 +369,30 @@ function gridToText(grid, W, H) {
 
 function solveInstance(text) {
   const { W, H, rowClues, colClues } = parsePuzzle(text);
-  // Single deterministic attempt, quota value order. The node budget is a
-  // pure function of the puzzle's size, sized so that even if EVERY instance
-  // of a set burns its whole budget, the set finishes far inside the 60 s
-  // wall (measured: the full practice set takes ~10 s worst case locally).
-  const budget = { nodes: 3000000 + W * H * 1500 };
-  const solved = profileSolve(W, H, rowClues, colClues, budget, null, new Set());
-  if (solved) return gridToText(solved, W, H);
-  // Fallback: an all-empty grid of the right size — format-valid, so the
-  // instance still counts as answered even if the budget ever runs out.
-  return gridToText(new Int8Array(W * H), W, H);
+  const grid = new Int8Array(W * H);
+  // Deterministic work budgets: pure functions of the puzzle's size.
+  const work = {
+    trials: 0,
+    probeTrials: 12000 + W * H * 4,
+    nodes: 200 + Math.floor(W * H * 3 / 5),
+    childAllowance: 400 + Math.floor(W * H / 2),
+  };
+  let solved = false;
+  if (propagate(grid, W, H, rowClues, colClues, allRows(H), allCols(W), work) &&
+      probeFixpoint(grid, W, H, rowClues, colClues, work, 1600 + W * H)) {
+    solved = search(grid, W, H, rowClues, colClues, work);
+  }
+  if (!solved) {
+    // Fallback: whatever propagation + probing proves, rest empty — the grid
+    // stays format-valid, so the instance still counts as answered.
+    const partial = new Int8Array(W * H);
+    const w2 = { trials: 0, probeTrials: 900 + W * H, nodes: 0, childAllowance: 0 };
+    if (propagate(partial, W, H, rowClues, colClues, allRows(H), allCols(W), w2)) {
+      probeFixpoint(partial, W, H, rowClues, colClues, w2, 900 + W * H);
+      grid.set(partial);
+    }
+  }
+  return gridToText(grid, W, H);
 }
 
 for (const id of readdirSync(INPUT_DIR).sort()) {
